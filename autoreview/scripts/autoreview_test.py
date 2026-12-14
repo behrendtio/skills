@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -53,6 +54,138 @@ DRAFT_REPORT = {
     "overall_explanation": "draft",
     "overall_confidence": 0.2,
 }
+
+
+class AutoreviewVersionTests(unittest.TestCase):
+    def test_version_ignores_typed_review_environment_defaults(self) -> None:
+        expected = "autoreview source-sha256:" + hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest() + "\n"
+        for name in ("AUTOREVIEW_MAX_REVIEW_PASSES", "AUTOREVIEW_ENGINE_TIMEOUT_SECONDS"):
+            for value in ("0", "invalid"):
+                with self.subTest(name=name, value=value):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with mock.patch.object(sys, "argv", ["autoreview", "--version"]), \
+                            mock.patch.dict(os.environ, {name: value}), \
+                            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit) as caught:
+                            AUTOREVIEW.main_impl()
+                    self.assertEqual(caught.exception.code, 0, stderr.getvalue())
+                    self.assertEqual(stdout.getvalue(), expected)
+                    self.assertEqual(stderr.getvalue(), "")
+
+    def test_version_exits_before_review_preparation(self) -> None:
+        stdout = io.StringIO()
+        expected = hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(sys, "argv", ["autoreview", "--version"]))
+            stack.enter_context(mock.patch.dict(os.environ, {
+                "AUTOREVIEW_ENGINE": "invalid", "AUTOREVIEW_MAX_PRIORITY": "invalid",
+            }))
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            for name in ("main_with_args", "preflight_git", "reviewer_args", "EngineStage"):
+                stack.enter_context(mock.patch.object(
+                    AUTOREVIEW, name, side_effect=AssertionError(f"unexpected {name}"),
+                ))
+            with self.assertRaises(SystemExit) as caught:
+                AUTOREVIEW.main_impl()
+        self.assertEqual(caught.exception.code, 0)
+        self.assertEqual(stdout.getvalue(), f"autoreview source-sha256:{expected}\n")
+
+    def test_unreadable_version_source_fails_without_a_fingerprint(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", ["autoreview", "--version"]), \
+                mock.patch.object(Path, "read_bytes", side_effect=OSError("fixture unreadable")), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                AUTOREVIEW.main_impl()
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("cannot read source for --version", stderr.getvalue())
+
+    def test_installed_version_identifies_executed_helper_without_side_effects(self) -> None:
+        repo = SCRIPT_PATH.resolve().parents[3]
+        with tempfile.TemporaryDirectory(prefix="autoreview-version.") as temporary:
+            root = Path(temporary)
+            cwd = root / "outside checkout with spaces 雪"
+            cwd.mkdir()
+            operator = root / "operator"
+            operator.mkdir()
+            outputs = [operator / name for name in ("human.txt", "report.json", "status.json")]
+            for path in [*outputs, operator / "config.toml", operator / "auth.json"]:
+                path.write_text("preserved fixture\n", encoding="utf-8")
+
+            def install(mode):
+                target = root / mode
+                result = subprocess.run([
+                    sys.executable, "-B", str(repo / "scripts/install-skills"),
+                    "--target", str(target), "--mode", mode, "autoreview",
+                ], cwd=cwd, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return target / "autoreview/scripts/autoreview"
+
+            def snapshot(directory):
+                return {
+                    str(path.relative_to(directory)): (
+                        stat.S_IMODE(path.lstat().st_mode),
+                        ("link", os.readlink(path)) if path.is_symlink()
+                        else ("directory",) if path.is_dir() else ("file", path.read_bytes()),
+                    ) for path in directory.rglob("*")
+                }
+
+            copied = install("copy")
+            before = snapshot(root), snapshot(SCRIPT_PATH.parent.parent)
+            env = {**os.environ, "HOME": str(operator), "USERPROFILE": str(operator),
+                   "PATH": str(root / "no executables"), "AUTOREVIEW_ENGINE": "invalid",
+                   "AUTOREVIEW_MAX_PRIORITY": "invalid", "AUTOREVIEW_MAX_REVIEW_PASSES": "invalid",
+                   "AUTOREVIEW_ENGINE_TIMEOUT_SECONDS": "0"}
+
+            def verify_version(helper):
+                result = subprocess.run([
+                    sys.executable, "-I", "-B", str(helper), "--version",
+                    "--output", str(outputs[0]), "--json-output", str(outputs[1]),
+                    "--status-output", str(outputs[2]), "--engine-stage-dir", str(root / "stage"),
+                ], cwd=cwd, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "autoreview source-sha256:"
+                                 + hashlib.sha256(helper.read_bytes()).hexdigest() + "\n")
+                self.assertEqual(result.stderr, "")
+
+            for helper in (SCRIPT_PATH.resolve(), copied):
+                with self.subTest(helper=helper):
+                    verify_version(helper)
+            self.assertEqual((snapshot(root), snapshot(SCRIPT_PATH.parent.parent)), before)
+
+            copied.write_bytes(copied.read_bytes() + b"\n# Changed copied source fixture.\n")
+            result = subprocess.run([sys.executable, "-I", "-B", str(copied), "--version"],
+                                    cwd=cwd, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "autoreview source-sha256:"
+                             + hashlib.sha256(copied.read_bytes()).hexdigest() + "\n")
+            self.assertNotEqual(copied.read_bytes(), SCRIPT_PATH.read_bytes())
+            unknown = subprocess.run([sys.executable, "-I", "-B", str(copied), "--unknown-flag"],
+                                     cwd=cwd, env={**env, "AUTOREVIEW_MAX_REVIEW_PASSES": "1",
+                                                   "AUTOREVIEW_ENGINE_TIMEOUT_SECONDS": "10"},
+                                     capture_output=True, text=True, timeout=10)
+            self.assertEqual(unknown.returncode, 2)
+            self.assertIn("unrecognized arguments", unknown.stderr)
+
+            # Finish every mandatory copy assertion before an optional skip:
+            # unittest fail-fast also stops the method after a skipped subtest.
+            with self.subTest(mode="symlink"):
+                probe = root / "symlink-capability-probe"
+                try:
+                    os.symlink(repo / "skills/autoreview", probe, target_is_directory=True)
+                except OSError as error:
+                    if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+                        raise
+                    self.skipTest(f"directory symlink privilege unavailable: {error}")
+                else:
+                    probe.unlink()
+                # Only the OS capability probe can skip; installer failures
+                # remain failures of the real symlink installation path.
+                linked = install("symlink")
+                before = snapshot(root), snapshot(SCRIPT_PATH.parent.parent)
+                verify_version(linked)
+                self.assertEqual((snapshot(root), snapshot(SCRIPT_PATH.parent.parent)), before)
 
 
 class AutoreviewCursorTests(unittest.TestCase):
@@ -330,20 +463,33 @@ class AutoreviewImageGitTests(unittest.TestCase):
                 AUTOREVIEW.branch_bundle(self.repo, self.base)
         self.assertEqual(len(reads), 1)
 
-    def test_unsupported_binary_and_spoofed_extension_are_rejected(self):
-        for name, data in [("payload.bin", b"\x00opaque"),
-                           ("fake.png", b"\x89PNG\r\n\x1a\n\x00truncated")]:
+    def test_unsupported_binary_and_malformed_image_have_distinct_diagnostics(self):
+        glb_json = b'{"asset":{"version":"2.0"}}'
+        glb_json += b" " * (-len(glb_json) % 4)
+        glb = (
+            b"glTF" + (2).to_bytes(4, "little") + (20 + len(glb_json)).to_bytes(4, "little")
+            + len(glb_json).to_bytes(4, "little") + b"JSON" + glb_json
+        )
+        for name, data, diagnostic in [
+            ("model.glb", glb, "unsupported binary"),
+            ("payload.bin", b"\x00opaque", "unsupported binary"),
+            ("fake.png", b"\x89PNG\r\n\x1a\n\x00truncated", "malformed image"),
+        ]:
             with self.subTest(name=name):
                 self.git("reset", "--hard", self.base)
                 self.commit(name, data)
-                with self.assertRaisesRegex(SystemExit, "unsupported or malformed"):
+                with self.assertRaisesRegex(SystemExit, diagnostic) as caught:
                     AUTOREVIEW.branch_bundle(self.repo, self.base)
+                self.assertIn(name, str(caught.exception))
+                if diagnostic == "unsupported binary":
+                    self.assertNotIn("malformed image", str(caught.exception))
 
     def test_attributes_cannot_hide_opaque_blobs_or_image_attachments(self):
         self.commit(".gitattributes", "* diff\n".encode())
         self.commit("hidden.bin", b"opaque\0payload")
-        with self.assertRaisesRegex(SystemExit, "unsupported or malformed"):
+        with self.assertRaisesRegex(SystemExit, "unsupported binary") as caught:
             AUTOREVIEW.branch_bundle(self.repo, self.base)
+        self.assertIn("hidden.bin", str(caught.exception))
         self.git("rm", "hidden.bin")
         self.git("commit", "-qm", "remove opaque")
         self.commit("portrait.png", AutoreviewImageEvidenceTests.PNG)
@@ -1023,7 +1169,8 @@ class AutoreviewAmpTests(unittest.TestCase):
             stream_engine_output=False,
             thinking="high",
         )
-        secret_prompt = "review diff PRIVATE_REVIEW_MARKER_8f3c"
+        private_marker = "PRIVATE_REVIEW_MARKER_8f3c"
+        secret_prompt = f"review diff {private_marker}\nCRLF\r\nbare\r🦊\nno final newline"
         observed: dict[str, object] = {}
 
         def fake_preflight(
@@ -1069,7 +1216,7 @@ class AutoreviewAmpTests(unittest.TestCase):
             settings_path = runtime_root / "settings.json"
             plugin_root = Path(str(env["XDG_CONFIG_HOME"])) / "amp" / "plugins"
             plugin_path = next(plugin_root.glob("autoreview-*.ts"))
-            observed["prompt"] = prompt_path.read_text(encoding="utf-8")
+            observed["prompt"] = prompt_path.read_bytes()
             observed["settings"] = json.loads(settings_path.read_text(encoding="utf-8"))
             observed["plugin"] = plugin_path.read_text(encoding="utf-8")
             observed["plugin_path"] = plugin_path
@@ -1118,9 +1265,9 @@ class AutoreviewAmpTests(unittest.TestCase):
         self.assertIn("--settings-file", command)
         self.assertNotIn("--orb-execute", command)
         self.assertEqual(command[command.index("--mode") + 1], "autoreview")
-        self.assertNotIn(secret_prompt, " ".join(command))
-        self.assertNotIn(secret_prompt, str(observed["input"]))
-        self.assertEqual(observed["prompt"], secret_prompt)
+        self.assertNotIn(private_marker, " ".join(command))
+        self.assertNotIn(private_marker, str(observed["input"]))
+        self.assertEqual(observed["prompt"], secret_prompt.encode("utf-8"))
         self.assertEqual(observed["workspace"], [])
         settings = observed["settings"]
         self.assertIsInstance(settings, dict)
@@ -1149,7 +1296,7 @@ class AutoreviewAmpTests(unittest.TestCase):
         })
         self.assertIn('tools: ["autoreview_generate"]', plugin)
         self.assertIn("readFileSync", plugin)
-        self.assertNotIn(secret_prompt, plugin)
+        self.assertNotIn(private_marker, plugin)
         env = observed["env"]
         self.assertIsInstance(env, dict)
         assert isinstance(env, dict)
@@ -1717,18 +1864,114 @@ class AutoreviewExecutableDiscoveryTests(unittest.TestCase):
 
 
 class AutoreviewCompatibilityTests(unittest.TestCase):
-    def test_default_reviewer_uses_sol_61_high_with_sol_6_access_retry(self) -> None:
+    def test_codex_web_search_selection_reaches_native_command(self) -> None:
+        for flags, enabled in (([], True), (["--no-web-search"], False)):
+            with self.subTest(enabled=enabled), mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(sys, "argv", ["autoreview", *flags]), \
+                    mock.patch.object(AUTOREVIEW, "resolve_command", return_value="/usr/bin/codex"), \
+                    tempfile.TemporaryDirectory() as tmpdir:
+                args = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
+                root = Path(tmpdir)
+                command = AUTOREVIEW.codex_command(
+                    args, root, root, root, root / "schema.json", root / "output.json",
+                    args.model, auth_config=[],
+                )
+                configs = [command[i + 1] for i, arg in enumerate(command) if arg == "-c"]
+                self.assertEqual("--search" in command, enabled)
+                self.assertEqual('web_search="disabled"' in configs, not enabled)
+
+    def test_default_reviewer_uses_sol_62_medium_ultrafast_with_sol_61_access_retry(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(sys, "argv", ["autoreview"]):
             reviewer = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
         self.assertEqual(reviewer.engine, "codex")
-        self.assertEqual(reviewer.model, "gpt-6.1-sol")
-        self.assertEqual(reviewer.thinking, "high")
-        self.assertEqual(reviewer.fallback_model, "gpt-6-sol")
+        self.assertEqual(reviewer.model, "gpt-6.2-sol")
+        self.assertEqual(reviewer.thinking, "medium")
+        self.assertEqual(reviewer.fallback_model, "gpt-6.1-sol")
+        self.assertEqual(AUTOREVIEW.codex_speed_override(reviewer), 'service_tier="ultrafast"')
 
-    def test_sol_61_and_astra_reject_unsupported_effort_before_preparation(self) -> None:
+    def test_codex_no_fallback_preserves_primary_selection(self) -> None:
+        for model, fallback in (("gpt-6.2-sol", None), ("gpt-6.1-sol", "gpt-6-sol"),
+                                ("gpt-6-sol", "gpt-6-luna"), ("gpt-5.6-sol", "gpt-5.6-terra")):
+            selections = (
+                (["--model", model], {}),
+                (["--model", "codex=" + model], {}),
+                ([], {"AUTOREVIEW_MODEL": model}),
+                ([], {"AUTOREVIEW_CODEX_MODEL": model}),
+            )
+            for model_args, env in selections:
+                for disabled in (False, True):
+                    with self.subTest(model=model, model_args=model_args, disabled=disabled), \
+                            mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                                sys, "argv", ["autoreview", *model_args, "--thinking", "high", "--codex-speed", "fast",
+                                              *(["--codex-no-fallback"] if disabled else [])],
+                            ):
+                        reviewer = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
+                    self.assertEqual(reviewer.model, model)
+                    self.assertEqual(reviewer.thinking, "high")
+                    self.assertEqual(AUTOREVIEW.codex_speed_override(reviewer), 'service_tier="fast"')
+                    self.assertEqual(reviewer.fallback_model, None if disabled else fallback)
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            sys, "argv", ["autoreview", "--codex-no-fallback"],
+        ):
+            args = AUTOREVIEW.parse_args()
+            self.assertIsNone(AUTOREVIEW.reviewer_args(args)[0].fallback_model)
+            del args.codex_no_fallback
+            self.assertEqual(AUTOREVIEW.reviewer_args(args)[0].fallback_model, "gpt-6.1-sol")
+
+    def test_codex_no_fallback_rejects_other_engines_before_preparation(self) -> None:
+        for engine in AUTOREVIEW.ENGINES:
+            if engine == "codex":
+                continue
+            with self.subTest(engine=engine), mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(sys, "argv", ["autoreview", "--codex-no-fallback"]), \
+                    mock.patch.object(AUTOREVIEW, "preflight_git", side_effect=AssertionError("unexpected preparation")):
+                # Other engines can have earlier platform admission refusals.
+                # Exercise this policy owner without replacing those guards.
+                args = AUTOREVIEW.parse_args()
+                args.engine = engine
+                with self.assertRaisesRegex(SystemExit, "--codex-no-fallback is only supported for codex"):
+                    AUTOREVIEW.main_with_args(args)
+
+    def test_codex_speed_default_yields_to_explicit_and_raw_service_tier(self) -> None:
+        cases = (
+            (["--codex-speed", "fast"], {}, 'service_tier="fast"'),
+            ([], {"AUTOREVIEW_CODEX_SPEED": "default"}, 'service_tier="default"'),
+            (["--codex-config", 'service_tier="flex"'], {}, None),
+        )
+        for argv, env, expected in cases:
+            with self.subTest(argv=argv, env=env), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(sys, "argv", ["autoreview", *argv]):
+                reviewer = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
+                self.assertEqual(AUTOREVIEW.codex_speed_override(reviewer), expected)
+
+    def test_astra_63_codex_tier_falls_back_for_unsupported_speeds(self) -> None:
+        for flags, env, expected in (
+            ([], {}, "default"),
+            (["--codex-speed", "ultrafast"], {}, "default"),
+            ([], {"AUTOREVIEW_CODEX_SPEED": "ultrafast"}, "default"),
+            (["--codex-config", 'service_tier="ultrafast"'], {}, "default"),
+            ([], {"AUTOREVIEW_CODEX_CONFIG": "service_tier=ultrafast"}, "default"),
+            (["--codex-config", 'service_tier="flex"'], {}, "default"),
+            (["--codex-speed", "flex"], {}, "default"),
+            (["--codex-config", 'service_tier="fast"'], {}, "fast"),
+            (["--codex-speed", "fast"], {}, "fast"),
+            (["--codex-speed", "default"], {}, "default"),
+            (["--model", "codex=gpt-6.2-astra"], {}, "ultrafast"),
+        ):
+            argv = ["autoreview", "--model", "gpt-6.3-astra", *flags]
+            with self.subTest(flags=flags, env=env), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(sys, "argv", argv):
+                reviewer = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
+                overrides = AUTOREVIEW.codex_config_overrides(reviewer)
+                speed = AUTOREVIEW.codex_speed_override(reviewer)
+                if speed:
+                    overrides.append(speed)
+                self.assertEqual(overrides, [f'service_tier="{expected}"'])
+
+    def test_sol_and_astra_reject_unsupported_effort_before_preparation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="autoreview-invalid-effort.") as tempdir:
             for model, effort, source in itertools.product(
-                (None, "gpt-6.1-sol", "gpt-6-astra"),
+                (None, "gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"),
                 ("none", "minimal", "ultra"),
                 ("cli", "keyed-cli", "environment", "global-environment"),
             ):
@@ -1753,16 +1996,29 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertEqual(result.stdout, "")
                     self.assertEqual(result.stderr.strip(),
-                                     f"invalid thinking level for codex model {model or 'gpt-6.1-sol'}: {effort} "
+                                     f"invalid thinking level for codex model {model or 'gpt-6.2-sol'}: {effort} "
                                      "(valid: high, low, max, medium, xhigh)")
+
+    def test_sol_and_astra_accept_supported_efforts(self) -> None:
+        for model, effort in itertools.product(
+            ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"),
+            ("low", "medium", "high", "xhigh", "max"),
+        ):
+            with self.subTest(model=model, effort=effort), \
+                    mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(sys, "argv", ["autoreview", "--model", model, "--thinking", effort]):
+                reviewer = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
+                self.assertEqual(reviewer.model, model)
+                self.assertEqual(reviewer.thinking, effort)
+                self.assertIsNone(reviewer.fallback_model)
 
     def test_model_validation_uses_effective_cli_overrides(self) -> None:
         cases = (
-            ({}, ["--thinking", "minimal", "--thinking", "codex=high"], "gpt-6.1-sol", "high"),
+            ({}, ["--thinking", "minimal", "--thinking", "codex=high"], "gpt-6.2-sol", "high"),
             ({"AUTOREVIEW_THINKING": "none", "AUTOREVIEW_CODEX_THINKING": "high"},
-             [], "gpt-6.1-sol", "high"),
+             [], "gpt-6.2-sol", "high"),
             ({"AUTOREVIEW_CODEX_THINKING": "minimal"},
-             ["--thinking", "high"], "gpt-6.1-sol", "high"),
+             ["--thinking", "high"], "gpt-6.2-sol", "high"),
             ({"AUTOREVIEW_CODEX_MODEL": "gpt-6.1-sol", "AUTOREVIEW_CODEX_THINKING": "none"},
              ["--thinking", "high"], "gpt-6.1-sol", "high"),
             ({"AUTOREVIEW_CODEX_MODEL": "gpt-6.1-sol", "AUTOREVIEW_CODEX_THINKING": "none"},
@@ -1793,13 +2049,13 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
                         sys, "argv", ["autoreview", *thinking_args],
                     ):
                         if effort in {"none", "minimal"}:
-                            with self.assertRaisesRegex(SystemExit, "invalid thinking level for codex model gpt-6.1-sol"):
+                            with self.assertRaisesRegex(SystemExit, "invalid thinking level for codex model gpt-6.2-sol"):
                                 AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())
                             continue
                         reviewer = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
-                    self.assertEqual(reviewer.model, "gpt-6.1-sol")
+                    self.assertEqual(reviewer.model, "gpt-6.2-sol")
                     self.assertEqual(reviewer.thinking, effort)
-                    self.assertEqual(reviewer.fallback_model, "gpt-6-sol")
+                    self.assertEqual(reviewer.fallback_model, "gpt-6.1-sol")
 
     def test_sol_and_luna_validate_effort_and_explicit_model_selections(self) -> None:
         for model, fallback in (("gpt-6.1-sol", "gpt-6-sol"), ("gpt-6-sol", "gpt-6-luna"), ("gpt-6-luna", None)):
@@ -1822,7 +2078,7 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
                                 continue
                             reviewer = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
                         self.assertEqual(reviewer.model, model)
-                        self.assertEqual(reviewer.thinking, effort or "high")
+                        self.assertEqual(reviewer.thinking, effort or "medium")
                         self.assertEqual(reviewer.fallback_model, fallback)
 
     def test_astra_preserves_supported_effort_and_explicit_model(self) -> None:
@@ -1841,7 +2097,7 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
                     with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", argv):
                         reviewer = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
                     self.assertEqual(reviewer.model, "gpt-6-astra")
-                    self.assertEqual(reviewer.thinking, effort or "high")
+                    self.assertEqual(reviewer.thinking, effort or "medium")
                     self.assertIsNone(reviewer.fallback_model)
 
     def test_astra_effort_restrictions_do_not_change_other_codex_models(self) -> None:
@@ -1889,7 +2145,7 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
         args = argparse.Namespace(codex_config=['model_verbosity="low"'])
         self.assertEqual(AUTOREVIEW.codex_config_keys(args), ["model_verbosity"])
 
-    def test_codex_retries_sol_6_after_default_sol_61_access_failure(self) -> None:
+    def test_codex_retries_sol_61_after_default_sol_62_access_failure(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
             sys, "argv", ["autoreview", "--no-web-search"],
         ):
@@ -1902,11 +2158,12 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
                 self.assertEqual(kwargs["input_text"], prompt)
                 model = command[command.index("--model") + 1]
                 events.append(model)
-                self.assertIn('model_reasoning_effort="high"', command)
-                if model == "gpt-6.1-sol":
+                self.assertIn('model_reasoning_effort="medium"', command)
+                self.assertIn('service_tier="ultrafast"', command)
+                if model == "gpt-6.2-sol":
                     return subprocess.CompletedProcess(
                         command, 1, AutoreviewEfficiencyTests.usage_event(),
-                        "The model `gpt-6.1-sol` does not exist or you do not have access to it.",
+                        "The model `gpt-6.2-sol` does not exist or you do not have access to it.",
                     )
                 output_path = Path(command[command.index("--output-last-message") + 1])
                 output_path.write_text(json.dumps({**FINAL_REPORT, "review_completion": "complete"}))
@@ -1921,14 +2178,14 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
                 result = AUTOREVIEW.run_reviewer(args, Path(tmpdir), prompt, set(), [])
                 self.assertTrue(result.complete)
                 self.assertEqual(result.report["findings"], [])
-            self.assertEqual(events, ["gpt-6.1-sol", "gpt-6-sol"])
+            self.assertEqual(events, ["gpt-6.2-sol", "gpt-6.1-sol"])
             usage = AUTOREVIEW.review_usage_summary(args)
             self.assertEqual(usage["attempts"], 2)
             self.assertEqual(usage["tokens"]["input_tokens"], 300)
             self.assertEqual(usage["partial_attempts"], 1)
             self.assertFalse(usage["complete"])
 
-    def test_default_sol_61_retries_only_access_failure_without_chaining(self) -> None:
+    def test_default_sol_62_retries_only_access_failure_without_chaining(self) -> None:
         failures = (
             ("network timeout", False),
             ("rate limit exceeded for {model}", False),
@@ -1957,7 +2214,7 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
                         mock.patch.object(AUTOREVIEW, "run_with_heartbeat", side_effect=fake_run):
                     with self.assertRaises(AUTOREVIEW.ReviewerUnavailable):
                         AUTOREVIEW.run_codex(args, Path(tmpdir), "review")
-                self.assertEqual(models, ["gpt-6.1-sol", "gpt-6-sol"] if retries else ["gpt-6.1-sol"])
+                self.assertEqual(models, ["gpt-6.2-sol", "gpt-6.1-sol"] if retries else ["gpt-6.2-sol"])
 
     def test_codex_runs_outside_repo_with_bundle_only_workspace(self) -> None:
         args = argparse.Namespace(
@@ -2043,6 +2300,8 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
             self.assertEqual(Path(env["CODEX_HOME"]).name, "codex-home")
             self.assertNotEqual(env["CODEX_HOME"], str((Path.home() / ".codex").resolve()))
             self.assertIn("features.shell_snapshot=false", observed["command"])
+            self.assertIn('web_search="disabled"', observed["command"])
+            self.assertNotIn("--search", observed["command"])
             self.assertIn("features.hooks=false", observed["command"])
             self.assertIn("features.plugins=false", observed["command"])
             self.assertIn("skills.include_instructions=false", observed["command"])
@@ -2201,6 +2460,931 @@ class AutoreviewCompatibilityTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(SystemExit, "result was not structured JSON"):
             AUTOREVIEW.extract_json(json.dumps(payload))
+
+class AutoreviewHostnameOptionTests(unittest.TestCase):
+    def parse(self, *arguments):
+        with mock.patch.object(sys, "argv", ["autoreview", *arguments]):
+            return AUTOREVIEW.parse_args()
+
+    def test_explicit_hostname_option_is_codex_only_and_single_selection(self):
+        args = self.parse("--codex-route", "API.Example.Invalid.", "--codex-no-fallback")
+        reviewer = AUTOREVIEW.reviewer_args(args)[0]
+        self.assertEqual(AUTOREVIEW.codex_route_selector(reviewer), "api.example.invalid")
+        self.assertIsNone(reviewer.fallback_model)
+        for arguments, message in (
+            (("--engine", "claude", "--codex-route", "api.example.invalid"), "only supported for codex"),
+            (("--codex-route", "api.example.invalid", "--codex-route", "other.invalid"), "exactly one"),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(SystemExit, message):
+                AUTOREVIEW.reviewer_args(self.parse(*arguments))
+        self.assertIsNone(AUTOREVIEW.codex_route_selector(self.parse()))
+
+
+class AutoreviewAuthFallbackTests(unittest.TestCase):
+    # Native Codex 360319d8 login/src/auth/manager.rs:217–221, independent of markers.
+    NATIVE_REFRESH_FAILURES = (
+        "Your access token could not be refreshed because your refresh token has expired. "
+        "Please log out and sign in again.",
+        "Your access token could not be refreshed because your refresh token was already used. "
+        "Please log out and sign in again.",
+        "Your access token could not be refreshed because your refresh token was revoked. "
+        "Please log out and sign in again.",
+        "Your access token could not be refreshed. Please log out and sign in again.",
+    )
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="autoreview-auth-fallback.")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.home = self.root / "operator"
+        self.home.mkdir()
+        self.env = mock.patch.dict(os.environ, {
+            "HOME": str(self.root), "CODEX_HOME": str(self.home),
+            "AUTOREVIEW_CODEX_CONFIG": "",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.failure = subprocess.CompletedProcess([], 1, "", "401 Unauthorized")
+
+    def configure_provider(self, *, base_url: str = "https://api.openai.com/v1", extra: str = "") -> None:
+        (self.home / "config.toml").write_text(
+            'model_provider = "review_api"\n'
+            '[model_providers.review_api]\n'
+            f'base_url = {json.dumps(base_url)}\n'
+            f'{extra}'
+            '[model_providers.review_api.auth]\n'
+            f'command = {json.dumps(sys.executable)}\n',
+        )
+
+    def test_route_projects_websocket_transport_and_rejects_non_boolean(self) -> None:
+        self.configure_provider(extra="supports_websockets = true\n")
+        flags = AUTOREVIEW.load_codex_inference_route(self.repo, ["model_provider=review_api"]).flags
+        self.assertIn("model_providers.review_api.supports_websockets=true", flags)
+        self.configure_provider(extra='supports_websockets = "yes"\n')
+        with self.assertRaises(SystemExit):
+            AUTOREVIEW.load_codex_inference_route(self.repo, ["model_provider=review_api"])
+
+    def test_authentication_markers_and_error_event_shapes(self) -> None:
+        for marker in AUTOREVIEW.CODEX_AUTH_FAILURE_MARKERS:
+            for event in (
+                {"type": "error", "message": marker.upper()},
+                {"type": "turn.failed", "error": {"message": marker}},
+            ):
+                with self.subTest(marker=marker, event=event):
+                    self.assertTrue(AUTOREVIEW.codex_authentication_failure(
+                        subprocess.CompletedProcess([], 1, json.dumps(event), ""),
+                    ))
+                    self.assertEqual(AUTOREVIEW.codex_failure_category(
+                        subprocess.CompletedProcess([], 1, "", marker),
+                    ), "authentication")
+
+    def test_authentication_detection_ignores_review_content(self) -> None:
+        stop = AUTOREVIEW.CodexAuthFailureStopper()
+        for line in (
+            "401 Unauthorized",
+            json.dumps({"type": "item.completed", "item": {
+                "type": "agent_message", "text": "refresh_token_reused",
+            }}),
+            json.dumps({"type": "item.completed", "item": {
+                "type": "command_execution", "aggregated_output": "token_expired",
+            }}),
+        ):
+            self.assertFalse(stop("stdout", line))
+        for line in ("Refreshing token", "Reloading refresh token from disk"):
+            self.assertFalse(stop("stderr", line))
+            self.assertFalse(AUTOREVIEW.codex_authentication_failure(
+                subprocess.CompletedProcess([], 1, "", line),
+            ))
+
+    def test_native_terminal_refresh_messages_and_event_shapes(self) -> None:
+        for message in self.NATIVE_REFRESH_FAILURES:
+            for event in (
+                {"type": "error", "message": message},
+                {"type": "turn.failed", "error": {"message": message}},
+            ):
+                with self.subTest(message=message, event=event):
+                    line = json.dumps(event)
+                    result = subprocess.CompletedProcess(
+                        [], 1, line, "Failed to refresh token status=400 Bad Request\n",
+                    )
+                    self.assertTrue(AUTOREVIEW.codex_authentication_failure(result))
+                    self.assertTrue(AUTOREVIEW.CodexAuthFailureStopper()("stdout", line))
+                    self.assertEqual(AUTOREVIEW.codex_failure_category(result), "authentication")
+                    self.assertFalse(AUTOREVIEW.codex_authentication_failure(
+                        AUTOREVIEW.TimedOutEngineProcess([], 124, line, result.stderr),
+                    ))
+
+    def test_native_refresh_messages_do_not_classify_review_content_or_near_matches(self) -> None:
+        for message in self.NATIVE_REFRESH_FAILURES:
+            for line in (
+                message,
+                json.dumps({"type": "item.completed", "item": {
+                    "type": "agent_message", "text": message,
+                }}),
+                json.dumps({"type": "item.completed", "item": {
+                    "type": "command_execution", "aggregated_output": message,
+                }}),
+            ):
+                with self.subTest(line=line):
+                    self.assertFalse(AUTOREVIEW.CodexAuthFailureStopper()("stdout", line))
+                    self.assertFalse(AUTOREVIEW.codex_authentication_failure(
+                        subprocess.CompletedProcess([], 1, line, ""),
+                    ))
+        for message in (
+            "Your access token could not be refreshed because you have since logged out or "
+            "signed in to another account. Please sign in again.",
+            "Your access token could not be refreshed; retrying the request.",
+            "Failed to refresh token: 400 Bad Request",
+            "Refreshing token",
+        ):
+            for stream, line in (
+                ("stdout", json.dumps({"type": "error", "message": message})),
+                ("stderr", message),
+            ):
+                with self.subTest(message=message, stream=stream):
+                    self.assertFalse(AUTOREVIEW.CodexAuthFailureStopper()(stream, line))
+                    self.assertFalse(AUTOREVIEW.codex_authentication_failure(
+                        subprocess.CompletedProcess(
+                            [], 1, line if stream == "stdout" else "",
+                            line if stream == "stderr" else "",
+                        ),
+                    ))
+
+    def test_definite_authentication_failures_stop_immediately(self) -> None:
+        for marker in AUTOREVIEW.CODEX_AUTH_TERMINAL_MARKERS:
+            for stream in ("stdout", "stderr"):
+                with self.subTest(marker=marker, stream=stream):
+                    line = marker.upper()
+                    if stream == "stdout":
+                        line = json.dumps({"type": "error", "message": line})
+                    self.assertTrue(AUTOREVIEW.CodexAuthFailureStopper()(stream, line))
+
+    def test_generic_authentication_failures_allow_two_lines_before_stopping(self) -> None:
+        for marker in AUTOREVIEW.CODEX_AUTH_RECOVERY_MARKERS:
+            with self.subTest(marker=marker), mock.patch.object(AUTOREVIEW.time, "monotonic", return_value=1):
+                stop = AUTOREVIEW.CodexAuthFailureStopper()
+                # Multiple markers in one line still count as one failure line.
+                self.assertFalse(stop("stderr", marker + ": HTTP 401"))
+                self.assertFalse(stop("stdout", json.dumps({"type": "error", "message": marker})))
+                self.assertTrue(stop("stderr", marker))
+
+    def test_generic_authentication_failure_window_expires(self) -> None:
+        for times, expected in (
+            ([0, 30, 60], [False, False, True]),
+            ([0, 30, 60.001, 61], [False, False, False, True]),
+        ):
+            with self.subTest(times=times), mock.patch.object(AUTOREVIEW.time, "monotonic", side_effect=times):
+                stop = AUTOREVIEW.CodexAuthFailureStopper()
+                self.assertEqual([stop("stderr", "401 Unauthorized") for _ in times], expected)
+
+    def test_single_401_and_benign_refresh_log_do_not_stop_child(self) -> None:
+        script = (
+            "import sys,time; print('HTTP 401', file=sys.stderr, flush=True); "
+            "print('Reloading refresh token from disk', file=sys.stderr, flush=True); "
+            "time.sleep(0.05); print('recovered', flush=True)"
+        )
+        result = AUTOREVIEW.run_with_heartbeat(
+            [sys.executable, "-c", script], self.repo, label="codex",
+            stop_on_output=AUTOREVIEW.CodexAuthFailureStopper(),
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("recovered", result.stdout)
+
+    def test_three_401_lines_stop_live_child(self) -> None:
+        script = (
+            "import sys,time; "
+            "print('401 Unauthorized\\nHTTP 401\\nstatus code 401', file=sys.stderr, flush=True); "
+            "time.sleep(30)"
+        )
+        started = time.monotonic()
+        result = AUTOREVIEW.run_with_heartbeat(
+            [sys.executable, "-c", script], self.repo, label="codex",
+            stop_on_output=AUTOREVIEW.CodexAuthFailureStopper(),
+        )
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(AUTOREVIEW.codex_authentication_failure(result))
+        self.assertFalse(AUTOREVIEW._OWNED_PROCESSES)
+
+    def test_authentication_stops_live_child_without_enabling_display(self) -> None:
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream):
+                line = (json.dumps({"type": "error", "message": "token_expired"})
+                        if stream == "stdout" else "refresh_token_reused")
+                script = ("import sys,time; print(" + repr(line)
+                          + f", file=sys.{stream}, flush=True); time.sleep(30)")
+                started = time.monotonic()
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    result = AUTOREVIEW.run_with_heartbeat(
+                        [sys.executable, "-c", script], self.repo,
+                        label="codex", heartbeat_seconds=30,
+                        stop_on_output=AUTOREVIEW.CodexAuthFailureStopper(),
+                    )
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(AUTOREVIEW.codex_authentication_failure(result))
+                self.assertEqual(stdout.getvalue() + stderr.getvalue(), "")
+                self.assertFalse(AUTOREVIEW._OWNED_PROCESSES)
+
+    def test_fallback_selects_only_validated_operator_route(self) -> None:
+        self.configure_provider()
+        provider, route = AUTOREVIEW.load_codex_auth_fallback_route(
+            self.repo, [], self.failure, command_auth=False,
+        )
+        self.assertEqual(provider, "review_api")
+        self.assertEqual(route, AUTOREVIEW.load_codex_inference_route(
+            self.repo, ["model_provider=review_api"],
+        ))
+
+    def test_auth_failure_reports_missing_toml_reader_for_provider_discovery(self) -> None:
+        self.configure_provider()
+        failure = subprocess.CompletedProcess([], 1, "", "401 Unauthorized PRIVATE_SENTINEL")
+        with mock.patch.dict(sys.modules, {"tomllib": None, "tomli": None}):
+            self.assertIsNone(AUTOREVIEW.load_codex_auth_fallback_route(
+                self.repo, [], command_auth=False,
+            ))
+            with self.assertRaisesRegex(
+                AUTOREVIEW.ReviewerUnavailable, r"authentication.*fallback provider.*Python 3\.11.*tomli",
+            ) as caught:
+                AUTOREVIEW.load_codex_auth_fallback_route(
+                    self.repo, [], failure, command_auth=False,
+                )
+        self.assertEqual(caught.exception.returncode, 1)
+        self.assertNotIn("PRIVATE_SENTINEL", str(caught.exception))
+
+    def test_fallback_rejects_explicit_provider_command_auth_and_non_auth_failure(self) -> None:
+        self.configure_provider()
+        for overrides, command_auth, result in (
+            (['model_provider = "review_api"'], False, self.failure),
+            ([], True, self.failure),
+            ([], False, subprocess.CompletedProcess([], 1, "", "connection reset")),
+            ([], False, subprocess.CompletedProcess([], 0, "", "401 Unauthorized")),
+            ([], False, AUTOREVIEW.TimedOutEngineProcess([], 124, "", "401 Unauthorized")),
+        ):
+            with self.subTest(overrides=overrides, command_auth=command_auth, result=result):
+                with mock.patch.object(AUTOREVIEW, "load_codex_inference_route") as load:
+                    self.assertIsNone(AUTOREVIEW.load_codex_auth_fallback_route(
+                        self.repo, overrides, result, command_auth=command_auth,
+                    ))
+                    load.assert_not_called()
+
+    def test_fallback_rejects_absent_invalid_and_split_routes(self) -> None:
+        config = self.home / "config.toml"
+        for contents in (None, "", 'model_provider = "openai"', "invalid TOML ["):
+            with self.subTest(contents=contents):
+                if contents is not None:
+                    config.write_text(contents)
+                self.assertIsNone(AUTOREVIEW.load_codex_auth_fallback_route(
+                    self.repo, [], self.failure, command_auth=False,
+                ))
+        self.configure_provider(base_url="http://example.invalid/v1")
+        self.assertIsNone(AUTOREVIEW.load_codex_auth_fallback_route(
+            self.repo, [], self.failure, command_auth=False,
+        ))
+        self.configure_provider()
+        self.assertIsNone(AUTOREVIEW.load_codex_auth_fallback_route(
+            self.repo, ["model_context_window=1000"], self.failure, command_auth=False,
+        ))
+
+    def test_login_probe_uses_filtered_operator_environment_and_captures_output(self) -> None:
+        for returncode, stdout, stderr, expected in (
+            (1, "", "Not logged in\n", True),
+            (0, "Not logged in\n", "", True),
+            (1, "", "", True),
+            (0, "", "Logged in using ChatGPT\n", False),
+            (1, "", "Error loading configuration PRIVATE_SENTINEL", False),
+            (2, "", "", False),
+        ):
+            with self.subTest(returncode=returncode, stdout=stdout, stderr=stderr), \
+                    mock.patch.object(AUTOREVIEW.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], returncode, stdout, stderr,
+                    )) as probe, contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(
+                    AUTOREVIEW.codex_subscription_login_missing(self.repo, "/codex", self.root), expected,
+                )
+                self.assertEqual(out.getvalue() + err.getvalue(), "")
+                self.assertEqual(probe.call_args.args, (["/codex", "login", "status"],))
+                kwargs = probe.call_args.kwargs
+                self.assertEqual(kwargs["cwd"], self.root)
+                self.assertEqual(
+                    kwargs["env"], AUTOREVIEW.safe_engine_env(self.repo, [Path("/codex").parent], engine="codex"),
+                )
+                self.assertEqual(kwargs["timeout"], 10)
+                self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                self.assertEqual(kwargs["stdout"], subprocess.PIPE)
+                self.assertEqual(kwargs["stderr"], subprocess.PIPE)
+
+    def test_login_probe_drops_checkout_path_and_startup_hooks(self) -> None:
+        checkout_bin = self.repo / "bin"
+        checkout_bin.mkdir()
+        codex_dir = self.root / "codex-bin"
+        codex_dir.mkdir()
+        hook = str(self.repo / "setup.cjs")
+        with mock.patch.dict(os.environ, {
+            "PATH": os.pathsep.join((str(checkout_bin), os.environ.get("PATH", ""))),
+            "NODE_OPTIONS": f"--require {hook}",
+            "OPENAI_API_KEY": "operator-key",
+        }), mock.patch.object(AUTOREVIEW.subprocess, "run", return_value=subprocess.CompletedProcess(
+            [], 0, "Logged in using ChatGPT\n", "",
+        )) as probe:
+            self.assertFalse(AUTOREVIEW.codex_subscription_login_missing(
+                self.repo, str(codex_dir / "codex"), self.root,
+            ))
+        env = probe.call_args.kwargs["env"]
+        self.assertNotIn("NODE_OPTIONS", env)
+        path = env["PATH"].split(os.pathsep)
+        self.assertEqual(path[0], str(codex_dir))
+        self.assertNotIn(str(checkout_bin), path)
+        self.assertEqual(env["HOME"], str(self.root))
+        self.assertEqual(env["CODEX_HOME"], str(self.home))
+        self.assertEqual(env["OPENAI_API_KEY"], "operator-key")
+
+    def test_login_probe_errors_and_timeout_are_unknown(self) -> None:
+        for error in (OSError("PRIVATE_SENTINEL"), subprocess.TimeoutExpired(
+            ["/codex", "login", "status"], 10, output="Not logged in PRIVATE_SENTINEL",
+        )):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(AUTOREVIEW.subprocess, "run", side_effect=error), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertFalse(AUTOREVIEW.codex_subscription_login_missing(self.repo, "/codex", self.root))
+                self.assertEqual(out.getvalue() + err.getvalue(), "")
+
+    def run_codex_attempts(
+        self, failures: list[str], *, explicit: bool = False,
+        login_missing: bool = False, configured: bool = True,
+        credential_store: str = "file", inspect_attempt=None,
+        no_fallback: bool = False, fallback_model: str | None = None,
+        failure_stdout: bool = False,
+    ):
+        if configured:
+            self.configure_provider()
+            config_path = self.home / "config.toml"
+            config_path.write_text(
+                f'cli_auth_credentials_store = "{credential_store}"\n' + config_path.read_text(),
+            )
+        with mock.patch.object(sys, "argv", [
+            "autoreview", "--no-web-search", "--engine-timeout-seconds", "900",
+            *(["--codex-no-fallback"] if no_fallback else []),
+        ]):
+            args = AUTOREVIEW.reviewer_args(AUTOREVIEW.parse_args())[0]
+        args.model = "review-model"
+        args.fallback_model = fallback_model
+        args.codex_config = ['model_provider="review_api"'] if explicit else []
+        commands = []
+        stoppers = []
+        temporary_paths = []
+
+        def run(command, _cwd, **kwargs):
+            commands.append(command)
+            temporary_paths.extend((
+                _cwd, Path(kwargs["env"]["HOME"]).parent,
+                Path(command[command.index("--output-schema") + 1]),
+                Path(command[command.index("--output-last-message") + 1]),
+            ))
+            if inspect_attempt is not None:
+                inspect_attempt(command, kwargs["env"], len(commands))
+            self.assertEqual(kwargs["input_text"], "same review input")
+            self.assertEqual(kwargs["max_runtime_seconds"], 900)
+            stopper = kwargs["stop_on_output"]
+            self.assertIsInstance(stopper, AUTOREVIEW.CodexAuthFailureStopper)
+            self.assertNotIn(stopper, stoppers)
+            stoppers.append(stopper)
+            if len(commands) <= len(failures):
+                failure = failures[len(commands) - 1]
+                return subprocess.CompletedProcess(
+                    command, 1, failure if failure_stdout else "",
+                    "" if failure_stdout else failure,
+                )
+            Path(command[command.index("--output-last-message") + 1]).write_text("clean")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        stderr = io.StringIO()
+        with mock.patch.object(AUTOREVIEW, "resolve_command", return_value=sys.executable), \
+                mock.patch.object(AUTOREVIEW, "ensure_codex_isolation_supported"), \
+                mock.patch.object(AUTOREVIEW, "codex_subscription_login_missing", return_value=login_missing) as probe, \
+                mock.patch.object(AUTOREVIEW, "load_codex_auth_fallback_route", wraps=AUTOREVIEW.load_codex_auth_fallback_route) as discover, \
+                mock.patch.object(AUTOREVIEW, "run_with_heartbeat", side_effect=run), \
+                contextlib.redirect_stderr(stderr):
+            try:
+                output = AUTOREVIEW.run_codex(args, self.repo, "same review input")
+            except AUTOREVIEW.ReviewerUnavailable as exc:
+                output = str(exc)
+            self.assertEqual(probe.call_count, int(configured and not explicit and not no_fallback))
+            if probe.call_count:
+                self.assertEqual(probe.call_args.args[0], self.repo)
+            if no_fallback:
+                discover.assert_not_called()
+        self.assertTrue(temporary_paths)
+        self.assertFalse(any(path.exists() for path in temporary_paths))
+        return commands, stderr.getvalue(), output
+
+    def test_no_fallback_missing_login_keeps_initial_subscription_route(self) -> None:
+        commands, notice, output = self.run_codex_attempts(
+            [], login_missing=True, no_fallback=True,
+        )
+        self.assertEqual(output, "clean")
+        self.assertEqual(len(commands), 1)
+        self.assertNotIn('model_provider="review_api"', commands[0])
+        self.assertEqual(notice, "")
+
+    def test_no_fallback_authentication_failure_never_reroutes(self) -> None:
+        for failure in ("401 Unauthorized", "token_expired"):
+            with self.subTest(failure=failure):
+                commands, notice, output = self.run_codex_attempts(
+                    [failure + " PRIVATE_SENTINEL"], no_fallback=True,
+                )
+                self.assertEqual(len(commands), 1)
+                self.assertNotIn('model_provider="review_api"', commands[0])
+                self.assertEqual(notice, "")
+                self.assertIn("authentication", output)
+                self.assertNotIn("PRIVATE_SENTINEL", notice + output)
+
+    def test_native_terminal_refresh_default_and_strict_routes(self) -> None:
+        for message in self.NATIVE_REFRESH_FAILURES:
+            for event in (
+                {"type": "error", "message": message + " PRIVATE_SENTINEL"},
+                {"type": "turn.failed", "error": {"message": message + " PRIVATE_SENTINEL"}},
+            ):
+                for strict in (False, True):
+                    with self.subTest(message=message, event=event, strict=strict):
+                        commands, notice, output = self.run_codex_attempts(
+                            [json.dumps(event)], failure_stdout=True, no_fallback=strict,
+                        )
+                        self.assertEqual(len(commands), 1 if strict else 2)
+                        self.assertNotIn('model_provider="review_api"', commands[0])
+                        self.assertEqual(
+                            [command[command.index("--model") + 1] for command in commands],
+                            ["review-model"] * len(commands),
+                        )
+                        if strict:
+                            self.assertEqual(notice, "")
+                            self.assertIn("authentication", output)
+                        else:
+                            self.assertIn('model_provider="review_api"', commands[1])
+                            self.assertEqual(notice.count("codex auth:"), 1)
+                            self.assertEqual(output, "clean")
+                        self.assertNotIn("PRIVATE_SENTINEL", notice + output)
+
+    API_ONLY = "The 'review-model' model is not supported when using Codex with a ChatGPT account."
+    ACCESS = "The model review-model does not exist or you do not have access to it."
+
+    @staticmethod
+    def attempt_routes(commands):
+        return [(command[command.index("--model") + 1], 'model_provider="review_api"' in command)
+                for command in commands]
+
+    def test_api_only_model_retries_same_model_on_configured_route(self) -> None:
+        commands, notice, output = self.run_codex_attempts([self.API_ONLY], fallback_model="alternate-model")
+        self.assertEqual(output, "clean")
+        self.assertEqual(self.attempt_routes(commands), [("review-model", False), ("review-model", True)])
+        self.assertEqual(notice, "codex auth: subscription route failed (model unsupported); "
+                         "retrying on configured provider review_api\n")
+
+    def test_api_only_model_keeps_access_retry_after_rerouting(self) -> None:
+        commands, _notice, output = self.run_codex_attempts(
+            [self.API_ONLY, self.ACCESS], fallback_model="alternate-model",
+        )
+        self.assertEqual(output, "clean")
+        self.assertEqual(self.attempt_routes(commands), [
+            ("review-model", False), ("review-model", True), ("alternate-model", True),
+        ])
+
+    def test_api_only_model_without_configured_route_takes_subscription_access_retry(self) -> None:
+        commands, notice, output = self.run_codex_attempts(
+            [self.API_ONLY], configured=False, fallback_model="alternate-model",
+        )
+        self.assertEqual(output, "clean")
+        self.assertEqual(self.attempt_routes(commands), [("review-model", False), ("alternate-model", False)])
+        self.assertEqual(notice, "codex model review-model is unavailable for this account; "
+                         "retrying with alternate-model\n")
+
+    def test_no_fallback_api_only_model_never_reroutes(self) -> None:
+        commands, notice, output = self.run_codex_attempts(
+            [self.API_ONLY], no_fallback=True, fallback_model="alternate-model",
+        )
+        self.assertEqual(self.attempt_routes(commands), [("review-model", False)])
+        self.assertEqual(notice, "")
+        self.assertIn("codex engine failed", output)
+
+    def test_api_only_reroute_ignores_review_content_and_timeouts(self) -> None:
+        self.configure_provider()
+        quoted = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": self.API_ONLY}})
+        for result in (
+            subprocess.CompletedProcess([], 1, quoted, ""),
+            AUTOREVIEW.TimedOutEngineProcess([], 124, "", self.API_ONLY),
+        ):
+            with self.subTest(result=type(result).__name__):
+                self.assertIsNone(AUTOREVIEW.load_codex_auth_fallback_route(
+                    self.repo, [], result, command_auth=False,
+                ))
+        self.assertEqual(AUTOREVIEW.load_codex_auth_fallback_route(
+            self.repo, [], subprocess.CompletedProcess([], 1, "", self.API_ONLY), command_auth=False,
+        )[0], "review_api")
+
+    def test_no_fallback_enforced_for_direct_namespace_model(self) -> None:
+        commands, notice, output = self.run_codex_attempts(
+            ["The model review-model does not exist or you do not have access to it."],
+            no_fallback=True, fallback_model="alternate-model",
+        )
+        self.assertEqual([command[command.index("--model") + 1] for command in commands], ["review-model"])
+        self.assertIn("codex engine failed", output)
+        self.assertEqual(notice, "")
+
+    def test_no_fallback_preserves_explicit_initial_provider_and_auth_store(self) -> None:
+        source_auth = self.home / "auth.json"
+        original = '{"tokens": {"refresh_token": "synthetic-token"}}'
+        source_auth.write_text(original)
+
+        def inspect(command, env, _attempt):
+            home = Path(env["CODEX_HOME"])
+            self.assertNotEqual(home, self.home)
+            self.assertTrue(home.is_dir())
+            self.assertFalse((home / "auth.json").exists())
+            self.assertIn('cli_auth_credentials_store="file"', command)
+
+        commands, notice, output = self.run_codex_attempts(
+            [], explicit=True, no_fallback=True, inspect_attempt=inspect,
+        )
+        self.assertEqual(output, "clean")
+        self.assertEqual(len(commands), 1)
+        self.assertIn('model_provider="review_api"', commands[0])
+        self.assertEqual(notice, "")
+        self.assertEqual(source_auth.read_text(), original)
+
+    def test_missing_login_starts_on_configured_route_without_subscription_attempt(self) -> None:
+        commands, notice, output = self.run_codex_attempts([], login_missing=True)
+        self.assertEqual(output, "clean")
+        self.assertEqual(len(commands), 1)
+        self.assertIn('model_provider="review_api"', commands[0])
+        self.assertEqual(notice, "codex auth: no subscription login; using configured provider review_api\n")
+
+    def test_logged_in_or_unknown_login_keeps_subscription_first(self) -> None:
+        commands, notice, output = self.run_codex_attempts([])
+        self.assertEqual(output, "clean")
+        self.assertEqual(len(commands), 1)
+        self.assertNotIn('model_provider="review_api"', commands[0])
+        self.assertEqual(notice, "")
+
+    def test_no_configured_provider_skips_login_probe(self) -> None:
+        commands, notice, output = self.run_codex_attempts([], configured=False)
+        self.assertEqual(output, "clean")
+        self.assertEqual(len(commands), 1)
+        self.assertNotIn('model_provider="review_api"', commands[0])
+        self.assertEqual(notice, "")
+
+    def test_fallback_retries_same_pass_once_and_prints_one_line(self) -> None:
+        commands, notice, output = self.run_codex_attempts(["401 Unauthorized PRIVATE_SENTINEL"])
+        self.assertEqual(output, "clean")
+        self.assertEqual(len(commands), 2)
+        self.assertNotIn('model_provider="review_api"', commands[0])
+        self.assertIn('model_provider="review_api"', commands[1])
+        self.assertEqual(notice, "codex auth: subscription route failed (authentication); "
+                         "retrying on configured provider review_api\n")
+
+    def test_fallback_failure_is_redacted_and_does_not_retry_again(self) -> None:
+        commands, notice, output = self.run_codex_attempts([
+            "token_expired PRIVATE_SENTINEL", "refresh_token_reused PRIVATE_SENTINEL",
+        ])
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(notice.count("codex auth:"), 1)
+        self.assertIn("authentication", output)
+        self.assertNotIn("PRIVATE_SENTINEL", notice + output)
+
+    def test_command_auth_uses_empty_file_store_without_subscription_credentials(self) -> None:
+        source_auth = self.home / "auth.json"
+        original = '{"tokens": {"refresh_token": "synthetic-expired-token"}}'
+        source_auth.write_text(original)
+        for explicit in (False, True):
+            for credential_store in ("file", "keyring"):
+                with self.subTest(explicit=explicit, credential_store=credential_store):
+                    homes = []
+
+                    def inspect(command, env, attempt):
+                        home = Path(env["CODEX_HOME"])
+                        homes.append(home)
+                        if explicit or attempt == 2:
+                            self.assertNotEqual(home, self.home)
+                            self.assertTrue(home.is_dir())
+                            self.assertFalse((home / "auth.json").exists())
+                            self.assertIn('cli_auth_credentials_store="file"', command)
+                            if not explicit:
+                                self.assertNotEqual(home, homes[0])
+                        elif credential_store == "file":
+                            self.assertTrue(os.path.samefile(home / "auth.json", source_auth))
+                        else:
+                            self.assertEqual(home, self.home)
+
+                    _, _, output = self.run_codex_attempts(
+                        [] if explicit else ["refresh_token_reused"], explicit=explicit,
+                        credential_store=credential_store, inspect_attempt=inspect,
+                    )
+                    self.assertEqual(output, "clean")
+                    self.assertEqual(source_auth.read_text(), original)
+
+    def test_explicit_route_authentication_failure_has_no_fallback_notice(self) -> None:
+        commands, notice, output = self.run_codex_attempts(["401 Unauthorized"], explicit=True)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(notice, "")
+        self.assertIn("authentication", output)
+
+
+class AutoreviewPreflightTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="autoreview-preflight.")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        environment = {key: os.environ[key] for key in (
+            "PATH", "PATHEXT", "SYSTEMROOT", "SystemRoot", "COMSPEC", "WINDIR",
+            "TEMP", "TMP", "TMPDIR", "DEVELOPER_DIR",
+        ) if key in os.environ}
+        environment.update({"HOME": str(self.root), "USERPROFILE": str(self.root)})
+        patch = mock.patch.dict(os.environ, environment, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Test")
+        self.git("config", "core.autocrlf", "false")
+        self.git("config", "commit.gpgsign", "false")
+        (self.repo / "source.txt").write_text("before\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD").strip()
+        self.git("branch", "base")
+        (self.repo / "source.txt").write_text("after\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "candidate")
+        self.head = self.git("rev-parse", "HEAD").strip()
+        previous = Path.cwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, previous)
+        self.block = self.root / "preflight.txt"
+        self.report = self.root / "report.json"
+        self.status = self.root / "status.json"
+
+    def git(self, *args):
+        return fixture_git(self.repo, *args, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+    def invoke(self, provider=None, *, extra=(), export=True, effect=None):
+        argv = [str(SCRIPT_PATH), "--mode", "branch", "--base", "base", "--engine", "codex",
+                "--json-output", str(self.report), "--status-output", str(self.status)]
+        if export:
+            argv += ["--preflight-output", str(self.block), "--preflight-repo", "upstream/example"]
+        argv += list(extra)
+        reply = {**FINAL_REPORT, "review_completion": "complete"} if provider is None else provider
+        engine = mock.Mock(side_effect=effect, return_value=json.dumps(reply))
+        self.stdout, self.stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(AUTOREVIEW, "run_engine", engine), \
+                contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(self.stderr):
+            result = AUTOREVIEW.main_impl()
+        self.engine = engine
+        return result
+
+    def payload(self):
+        text = self.block.read_text()
+        self.assertTrue(text.startswith("<!-- openclaw-preflight:v1\n"))
+        self.assertTrue(text.endswith("\n-->"))
+        self.assertLessEqual(len(text.encode()), 4096)
+        payload = json.loads(text.split("\n", 1)[1].rsplit("\n", 1)[0])
+        self.assertLessEqual(len(payload["summary"].encode()), 512)
+        return payload
+
+    def test_export_preserves_native_outputs_and_explicit_target(self):
+        self.assertEqual(self.invoke(export=False), 0)
+        native_report, native_status = self.report.read_bytes(), self.status.read_bytes()
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.report.read_bytes(), native_report)
+        self.assertEqual(self.status.read_bytes(), native_status)
+        payload = self.payload()
+        self.assertEqual(set(payload), {"v", "repo", "base", "head", "tool", "completion", "summary"})
+        self.assertEqual((payload["repo"], payload["base"], payload["head"]),
+                         ("upstream/example", self.base, self.head))
+        self.assertEqual(payload["tool"], {"name": "autoreview", "version":
+                         "source-" + hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest()[:12]})
+        self.assertEqual(payload["completion"], "complete")
+        self.assertIn("Threshold P0; lower priorities not assessed; status scoped-clean", payload["summary"])
+        self.engine.assert_called_once()
+
+    def test_native_incomplete_incorrect_and_filtered_are_not_clean(self):
+        finding = {"title": "Synthetic finding", "body": "Synthetic detail.", "priority": "P1",
+                   "confidence": 0.9, "category": "bug",
+                   "code_location": {"file_path": "source.txt", "line": 1}}
+        for provider, status, completion, code in (
+            ({**FINAL_REPORT, "review_completion": "incomplete"}, "incomplete", "partial", 2),
+            ({**FINAL_REPORT, "overall_correctness": "patch is incorrect", "review_completion": "complete"},
+             "incorrect", "complete", 1),
+            ({**FINAL_REPORT, "findings": [finding], "review_completion": "complete"},
+             "filtered", "complete", 0),
+            ({**FINAL_REPORT, "findings": [{**finding, "priority": "P0"}], "review_completion": "complete"},
+             "findings", "complete", 1),
+        ):
+            with self.subTest(status=status):
+                self.assertEqual(self.invoke(provider), code)
+                payload = self.payload()
+                self.assertEqual(payload["completion"], completion)
+                self.assertIn("status " + status, payload["summary"])
+                self.assertNotIn("Synthetic detail", self.block.read_text())
+                if status == "filtered":
+                    self.assertIn("priority-filtered 1", payload["summary"])
+
+    def test_unsupported_and_unpaired_options_fail_before_work(self):
+        for args in (
+            ["--preflight-output", str(self.block)], ["--preflight-repo", "owner/repo"],
+            ["--mode", "local"], ["--mode", "commit"], ["--dry-run"],
+            ["--preflight-repo", "https://github.com/owner/repo"],
+            ["--preflight-repo", "o/" + "x" * 255],
+        ):
+            prefix = [] if len(args) == 2 and args[0] in ("--preflight-output", "--preflight-repo") and args[1] in (str(self.block), "owner/repo") else [
+                "--preflight-output", str(self.block), "--preflight-repo", "owner/repo"]
+            with self.subTest(args=args), mock.patch.object(sys, "argv", [str(SCRIPT_PATH), *prefix, *args]), \
+                    mock.patch.object(AUTOREVIEW, "preflight_git") as git_probe, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    AUTOREVIEW.main_impl()
+                git_probe.assert_not_called()
+
+    def test_dirty_and_empty_ranges_fail_without_review(self):
+        for change in ("tracked", "untracked", "empty"):
+            with self.subTest(change=change):
+                if change == "tracked":
+                    (self.repo / "source.txt").write_text("dirty\n")
+                elif change == "untracked":
+                    (self.repo / "new.txt").write_text("untracked\n")
+                else:
+                    self.git("update-ref", "refs/heads/base", self.head)
+                with mock.patch.object(AUTOREVIEW, "run_review_passes") as engine:
+                    with self.assertRaises(SystemExit):
+                        self.invoke()
+                    engine.assert_not_called()
+                (self.repo / "source.txt").write_text("after\n")
+                (self.repo / "new.txt").unlink(missing_ok=True)
+                self.assertFalse(self.block.exists())
+
+    def test_pre_snapshot_dirty_race_and_forged_head_fail_without_review(self):
+        original = AUTOREVIEW.source_tree_snapshot
+        def dirty_snapshot(*args, **kwargs):
+            (self.repo / "source.txt").write_text("racing edit\n")
+            return original(*args, **kwargs)
+        with mock.patch.object(AUTOREVIEW, "source_tree_snapshot", side_effect=dirty_snapshot), \
+                mock.patch.object(AUTOREVIEW, "run_review_passes") as engine:
+            with self.assertRaises(SystemExit):
+                self.invoke()
+            engine.assert_not_called()
+        (self.repo / "source.txt").write_text("after\n")
+        captured = AUTOREVIEW.branch_bundle(self.repo, self.base)._replace(commit="1" * 40)
+        with mock.patch.object(AUTOREVIEW, "build_bundle", return_value=captured), \
+                mock.patch.object(AUTOREVIEW, "run_review_passes") as engine:
+            with self.assertRaises(SystemExit):
+                self.invoke()
+            engine.assert_not_called()
+
+    def test_captured_merge_base_does_not_follow_a_moving_ref(self):
+        def reply(*_args):
+            self.git("update-ref", "refs/heads/base", self.head)
+            return json.dumps({**FINAL_REPORT, "review_completion": "complete"})
+        self.assertEqual(self.invoke(effect=reply), 0)
+        self.assertEqual(self.payload()["base"], self.base)
+
+    def test_source_mutation_and_invalid_result_do_not_leave_stale_block(self):
+        self.block.write_text("old block")
+        def reply(*_args):
+            (self.repo / "source.txt").write_text("changed during review\n")
+            return json.dumps({**FINAL_REPORT, "review_completion": "complete"})
+        self.assertEqual(self.invoke(effect=reply), 1)
+        self.assertFalse(self.block.exists())
+        (self.repo / "source.txt").write_text("after\n")
+        self.block.write_text("old block")
+        with self.assertRaises(AUTOREVIEW.ReviewerUnavailable):
+            self.invoke(effect=lambda *_: "invalid report")
+        self.assertFalse(self.block.exists())
+        self.assertEqual(json.loads(self.status.read_text())["status"], "reviewer_unavailable")
+
+    def test_export_failure_preserves_native_outcome(self):
+        original = AUTOREVIEW.atomic_write_text
+        def write(path, text):
+            if path == self.block:
+                raise OSError("synthetic output error")
+            return original(path, text)
+        self.block.write_text("stale block")
+        with mock.patch.object(AUTOREVIEW, "atomic_write_text", side_effect=write):
+            self.assertEqual(self.invoke(), 0)
+        self.assertFalse(self.block.exists())
+        self.assertIn("preflight export failed", self.stderr.getvalue())
+        self.assertEqual(json.loads(self.status.read_text())["exit_code"], 0)
+        self.assertEqual(json.loads(self.report.read_text())["review_status"], "scoped-clean")
+
+    def test_late_export_mutation_keeps_already_published_native_status(self):
+        original = AUTOREVIEW.write_review_status
+        def write(*args, **kwargs):
+            original(*args, **kwargs)
+            (self.repo / "source.txt").write_text("changed after native publication\n")
+        with mock.patch.object(AUTOREVIEW, "write_review_status", side_effect=write):
+            self.assertEqual(self.invoke(), 0)
+        self.assertFalse(self.block.exists())
+        self.assertIn("preflight export failed", self.stderr.getvalue())
+        self.assertEqual(json.loads(self.status.read_text())["status"], "scoped-clean")
+
+    def test_non_codex_engine_and_expect_findings_keep_native_meaning(self):
+        self.assertEqual(self.invoke(extra=("--engine", "pi", "--expect-findings")), 1)
+        self.assertEqual(json.loads(self.status.read_text())["engine"], "pi")
+        self.assertEqual(self.payload()["completion"], "complete")
+        self.assertIn("status scoped-clean", self.payload()["summary"])
+
+    def test_auto_branch_and_full_priority_range_are_supported(self):
+        self.git("checkout", "-qb", "feature")
+        self.assertEqual(self.invoke(extra=("--mode", "auto", "--max-priority", "P3")), 0)
+        self.assertIn("Threshold P3; status scoped-clean", self.payload()["summary"])
+        self.assertNotIn("lower priorities", self.payload()["summary"])
+
+    def test_later_failed_pass_never_exports_an_earlier_report(self):
+        self.block.write_text("stale block")
+        failed = AUTOREVIEW.ReviewerUnavailable("synthetic later pass failed")
+        prompts = AUTOREVIEW.prepare_review_prompts
+        def two_passes(*args, **kwargs):
+            first = prompts(*args, **kwargs)[0]
+            return [first, first]
+        replies = iter([json.dumps({**FINAL_REPORT, "review_completion": "complete"}), failed])
+        def reply(*_args):
+            result = next(replies)
+            if isinstance(result, Exception) or isinstance(result, SystemExit):
+                raise result
+            return result
+        with mock.patch.object(AUTOREVIEW, "prepare_review_prompts", side_effect=two_passes):
+            with self.assertRaises(AUTOREVIEW.ReviewerUnavailable):
+                self.invoke(effect=reply)
+        self.assertFalse(self.block.exists())
+        self.assertFalse(self.report.exists())
+        self.assertEqual(json.loads(self.status.read_text())["status"], "reviewer_unavailable")
+
+    def test_all_sensitive_omitted_changes_are_not_exportable(self):
+        self.git("update-ref", "refs/heads/base", self.head)
+        (self.repo / ".env").write_text("SYNTHETIC=value\n")
+        self.git("add", ".env")
+        self.git("commit", "-qm", "sensitive path fixture")
+        with mock.patch.object(AUTOREVIEW, "run_review_passes") as engine:
+            with self.assertRaises(SystemExit):
+                self.invoke()
+            engine.assert_not_called()
+
+    def test_output_alias_and_repository_destination_fail_before_review(self):
+        for path in (self.repo / "preflight.txt", self.report, self.status):
+            with self.subTest(path=path), mock.patch.object(AUTOREVIEW, "run_review_passes") as engine:
+                with self.assertRaises(SystemExit):
+                    self.invoke(extra=("--preflight-output", str(path)))
+                engine.assert_not_called()
+
+    def test_engine_stage_namespace_is_preserved_before_review(self):
+        stage = self.root / "stage"
+        stage.mkdir()
+        for name in ("engine-stage.json", ".engine-stage.partial", "other.txt"):
+            path = stage / name
+            path.write_text("diagnostic sentinel")
+            with self.subTest(name=name), mock.patch.object(AUTOREVIEW, "run_review_passes") as engine:
+                with self.assertRaisesRegex(SystemExit, "outside --engine-stage-dir"):
+                    self.invoke(extra=("--preflight-output", str(path), "--engine-stage-dir", str(stage)))
+                engine.assert_not_called()
+                self.assertEqual(path.read_text(), "diagnostic sentinel")
+
+    @unittest.skipIf(os.name == "nt", "symlink privilege is not available in standard Windows CI")
+    def test_engine_stage_resolved_aliases_are_preserved(self):
+        stage = self.root / "stage"
+        stage.mkdir()
+        diagnostic = stage / "engine-stage.json"
+        diagnostic.write_text("diagnostic sentinel")
+        directory_alias = self.root / "stage-alias"
+        directory_alias.symlink_to(stage, target_is_directory=True)
+        file_alias = self.root / "output-alias"
+        file_alias.symlink_to(diagnostic)
+        for path, stage_path in ((directory_alias / diagnostic.name, stage),
+                                 (file_alias, stage), (diagnostic, directory_alias)):
+            with self.subTest(path=path), mock.patch.object(AUTOREVIEW, "run_review_passes") as engine:
+                with self.assertRaisesRegex(SystemExit, "outside --engine-stage-dir"):
+                    self.invoke(extra=("--preflight-output", str(path), "--engine-stage-dir", str(stage_path)))
+                engine.assert_not_called()
+                self.assertEqual(diagnostic.read_text(), "diagnostic sentinel")
+        self.assertTrue(file_alias.is_symlink())
+
+    def test_engine_stage_case_and_unicode_aliases_are_refused_portably(self):
+        # Match the conservative spelling rules even on case-sensitive filesystems.
+        for name, alias in (("stage-case", "STAGE-CASE"), ("\u00e9tape", "e\u0301tape")):
+            stage = self.root / name
+            stage.mkdir()
+            diagnostic = stage / "engine-stage.json"
+            diagnostic.write_text("diagnostic sentinel")
+            with self.subTest(alias=alias), mock.patch.object(AUTOREVIEW, "run_review_passes") as engine:
+                with self.assertRaisesRegex(SystemExit, "outside --engine-stage-dir"):
+                    self.invoke(extra=("--preflight-output", str(self.root / alias / diagnostic.name),
+                                       "--engine-stage-dir", str(stage)))
+                engine.assert_not_called()
+                self.assertEqual(diagnostic.read_text(), "diagnostic sentinel")
+
 
 if __name__ == "__main__":
     unittest.main()
