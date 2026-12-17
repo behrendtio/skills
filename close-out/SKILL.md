@@ -54,10 +54,12 @@ After two non-converging fix cycles, pause to recheck scope and root causes. Con
 
 After one clean discovery review:
 
-1. Use the available `autoreview` skill and follow its instructions faithfully except that this workflow always fixes the engine selection to Codex only.
-2. Invoke the helper with `--engine codex`. Do not use `--panel`, `--reviewers`, Claude, Pi, or any other review engine, even for high-risk changes or when environment defaults select another engine.
+1. Follow the available `autoreview` skill with the engine and priority fixed by this workflow.
+2. Pass `--engine codex --max-priority P2` explicitly on every run, including reruns after fixes. This covers P0, P1 and P2 findings regardless of the helper or environment defaults. Do not use `--panel`, `--reviewers`, Claude, Pi, or any other review engine, even for high-risk changes.
 3. Allow only autoreview's documented Codex Sol-to-Terra account-access fallback. On capacity, rate-limit, authentication, transport, or unrelated engine failure, keep Codex selected and stop with the exact failure; never switch engines or create a panel.
 4. Select a review target that covers the complete intended change. Never treat an empty local diff as proof when committed branch changes remain.
+   - If preparation refuses unsupported binaries (e.g. modified WebPs), automatically retry with the same settings in a disposable Git copy. Omit only the refused paths from the review snapshot (use a temporary commit for branch mode). Keep those files in discovery and direct validation.
+   - Before retrying, compare against the original diff from the same pinned base with those paths excluded, preserving staged, unstaged and untracked changes. Stop unless the remaining diff is nonempty and matches byte for byte.
 5. Run focused tests in parallel with autoreview when appropriate, or run them separately when credentials, isolation, or project tooling require it.
 6. Verify every autoreview finding before editing and apply the same frozen scope ledger and three-part acceptance test used in discovery. Autoreview grants no broader authority: a finding is not acceptable merely because it is valid, severe, located in a changed file, or recommended by the reviewer.
 7. Treat valid out-of-scope autoreview findings as follow-ups. Do not let them cause code, test, formatting, generated-file, or configuration changes.
@@ -69,7 +71,7 @@ After one clean discovery review:
 Stop only when all of these describe the same unchanged diff:
 
 - One full discovery review has no accepted in-scope findings.
-- A single-engine Codex autoreview run using `--engine codex` has no accepted/actionable findings remaining.
+- A single-engine Codex autoreview run using `--engine codex --max-priority P2` covers all changes except any refused binaries and has no accepted/actionable findings remaining.
 - Required deterministic checks pass.
 - Direct behavior validation passes when the change affects observable UI, CLI, API, runtime, or generated artifacts.
 - Every accepted fix batch has been committed and pushed successfully through `git-commit-and-push`.
@@ -88,7 +90,7 @@ Report concisely:
 - Fixes made by batch.
 - Tests and direct behavior proof run.
 - Commit hashes and subjects, pull results, pushed branch, remote, and upstream-tracking result for every fix round.
-- The final discovery result and the exact single-engine Codex autoreview command/result on the unchanged diff.
+- The final discovery result, exact Codex autoreview command and result, and any skipped binary paths with their separate validation.
 - Any conscious follow-ups or blockers.
 
 Do not claim the change was shipped, merged, or included in a PR unless that separate work was explicitly requested and completed.
